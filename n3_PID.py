@@ -1,42 +1,109 @@
 import time
 from pubsub import pub
-from event_bus import TOPIC_RPM_DATA, TOPIC_PID_OUTPUT
+from event_bus import TOPIC_RPM_DATA, TOPIC_PID_OUTPUT, TOPIC_CMD_SEND
+
+
+class TrapezoidalTrajectoryGenerator:
+    """
+    Trapezoidal Velocity Profile (ความเร่งคงที่แบบเชิงเส้น / สี่เหลี่ยมคางหมู)
+    accel_rate: อัตราการเร่งความเร็ว (RPM / วินาที)
+    decel_rate: อัตราการชะลอความเร็ว (RPM / วินาที)
+    """
+    def __init__(self, accel_rate=30.0, decel_rate=40.0):
+        self.accel_rate = float(accel_rate)
+        self.decel_rate = float(decel_rate)
+        self.target_rpm = [0.0, 0.0, 0.0, 0.0]
+        self.current_rpm = [0.0, 0.0, 0.0, 0.0]
+        self.last_update = time.time()
+
+    def set_target(self, new_target):
+        self.target_rpm = [float(v) for v in new_target]
+        self.last_update = time.time()
+
+    def update(self):
+        now = time.time()
+        dt = now - self.last_update
+        self.last_update = now
+
+        if dt <= 0.0 or dt > 0.5:
+            dt = 0.05
+
+        for i in range(4):
+            curr = self.current_rpm[i]
+            targ = self.target_rpm[i]
+            diff = targ - curr
+
+            if abs(diff) < 1e-6:
+                self.current_rpm[i] = targ
+                continue
+
+            # ใช้ decel_rate เมื่อชะลอเข้าใกล้ศูนย์ สวนทางกับทิศทางเดิม หรือลดความเร็วลงจากค่าปัจจุบัน
+            is_decel = (
+                curr != 0.0
+                and (targ == 0.0 or (curr * targ < 0) or abs(targ) < abs(curr))
+            )
+            rate = self.decel_rate if is_decel else self.accel_rate
+            max_step = rate * dt
+
+            if abs(diff) <= max_step:
+                self.current_rpm[i] = targ
+            else:
+                self.current_rpm[i] += max_step if diff > 0 else -max_step
+
+        return self.current_rpm
+
 
 class PIDNode:
-    def __init__(self, kp=1.0, ki=0.1, kd=0.05):
-        # PID Gains
+    def __init__(
+        self,
+        kp=3.0,
+        ki=0.3,
+        kd=0.03,
+        base_rpm=45.0,
+        accel_rate=100.0,
+        decel_rate=100.0,
+    ):
         self.kp = kp
         self.ki = ki
         self.kd = kd
 
-        # Target RPM สำหรับมอเตอร์ทั้ง 4 ล้อ [M1, M2, M3, M4]
-        self.target_rpm = [0.0, 0.0, 0.0, 0.0]
+        # ปรับ base_rpm เป็น 45.0 ให้สอดคล้องกับความเร็วปฏิบัติการจริง (~40-50 RPM)
+        self.base_rpm = base_rpm
 
-        self.pwm_dirs = [-1, -1, -1, -1]
+        self.trajectory = TrapezoidalTrajectoryGenerator(
+            accel_rate=accel_rate,
+            decel_rate=decel_rate,
+        )
+        self.pwm_dirs = [-1, 1, -1, 1]
 
-        # ตัวแปรสำหรับคำนวณ PID Loop
         self.prev_errors = [0.0, 0.0, 0.0, 0.0]
+        self.prev_actuals = [0.0, 0.0, 0.0, 0.0]
         self.integrals = [0.0, 0.0, 0.0, 0.0]
         self.last_time = time.time()
 
-        # ข้อจำกัดสัญญาณ Output PWM (BTS7960 รองรับ -255 ถึง 255)
         self.min_out = -255
         self.max_out = 255
 
-        # Subscribe รับค่า RPM จริงจากหุ่นยนต์ผ่าน Event Bus
         pub.subscribe(self.on_rpm_received, TOPIC_RPM_DATA)
-        print("[PID Node] Initialized & Active...")
+        pub.subscribe(self.on_cmd_received, TOPIC_CMD_SEND)
+        print("[PID Node] Anti-Spike Trapezoidal PID Activated...")
 
-    def update_gains(self, kp, ki, kd):
-        self.kp = kp
-        self.ki = ki
-        self.kd = kd
-        self.reset_pid()
-        print(f"[PID Node] Gains Updated -> Kp: {self.kp:.2f}, Ki: {self.ki:.2f}, Kd: {self.kd:.2f}")
+    def on_cmd_received(self, cmd):
+        target = [0.0, 0.0, 0.0, 0.0]
 
-    def set_target_rpm(self, targets):
-        if len(targets) == 4:
-            self.target_rpm = [float(t) for t in targets]
+        # เครื่องหมาย Target RPM สำหรับ 4WD Differential
+        if cmd == 'W':
+            target = [self.base_rpm, self.base_rpm, self.base_rpm, self.base_rpm]
+        elif cmd == 'S':
+            target = [-self.base_rpm, -self.base_rpm, -self.base_rpm, -self.base_rpm]
+        elif cmd == 'A':
+            target = [-self.base_rpm, self.base_rpm, -self.base_rpm, self.base_rpm]
+        elif cmd == 'D':
+            target = [self.base_rpm, -self.base_rpm, self.base_rpm, -self.base_rpm]
+        elif cmd == 'X':
+            target = [0.0, 0.0, 0.0, 0.0]
+
+        self.trajectory.set_target(target)
 
     def reset_pid(self):
         self.prev_errors = [0.0, 0.0, 0.0, 0.0]
@@ -47,50 +114,52 @@ class PIDNode:
         current_time = time.time()
         dt = current_time - self.last_time
 
-        if dt <= 0.0:
-            dt = 0.05
-        elif dt > 1.0:
+        if dt <= 0.0 or dt > 0.5:
             dt = 0.05
             self.reset_pid()
 
         self.last_time = current_time
+        smooth_targets = self.trajectory.update()
         pwm_output = []
 
         for i in range(4):
-            target = self.target_rpm[i]
+            target = smooth_targets[i]
             actual = float(rpm_list[i]) if i < len(rpm_list) else 0.0
 
-            # 1. Error = Target - Actual (เนื่องจาก RPM ล้อขวาถูกสลับให้เป็นบวกแล้ว จึงลบกันตรงๆ ได้เลย)
             error = target - actual
 
-            # 2. Proportional Term (P)
+            # P Term
             p_term = self.kp * error
 
-            # 3. Integral Term (I) พร้อมระบบ Anti-windup
-            self.integrals[i] += error * dt
-            self.integrals[i] = max(-100.0, min(100.0, self.integrals[i]))
+            # I Term
+            if abs(target) < 0.1 and abs(actual) < 1.0:
+                self.integrals[i] = 0.0
+            else:
+                self.integrals[i] += error * dt
+                self.integrals[i] = max(-30.0, min(30.0, self.integrals[i]))
             i_term = self.ki * self.integrals[i]
 
-            # 4. Derivative Term (D)
-            derivative = (error - self.prev_errors[i]) / dt
-            d_term = self.kd * derivative
+            # D Term (Derivative on Measurement)
+            d_actual = (actual - self.prev_actuals[i]) / dt
+            d_term = -self.kd * d_actual
 
-            # 5. รวมสัญญาณ PID Output พื้นฐาน
+            # รวม Output
             base_output = p_term + i_term + d_term
-
-            # 5.1 คูณทิศทางของฮาร์ดแวร์ (สลับเครื่องหมาย M1 และ M3 ให้ติดลบเมื่อเดินหน้า)
             directional_output = base_output * self.pwm_dirs[i]
 
-            # 6. Clamp ผลลัพธ์ PWM ให้อยู่ในช่วง [-255, 255]
-            output_clamped = int(max(self.min_out, min(self.max_out, directional_output)))
+            # เมื่อสั่งหยุดและหุ่นยนต์ชะลอจนความเร็วต่ำกว่า 1.5 RPM ให้สั่ง PWM = 0 เพื่อตัดไฟเบรกอย่างนุ่มนวล
+            if abs(target) < 0.1 and abs(actual) < 1.5:
+                output_clamped = 0
+            else:
+                output_clamped = int(max(self.min_out, min(self.max_out, directional_output)))
+
             pwm_output.append(output_clamped)
-
-            # บันทึก Error ล่าสุดสำหรับรอบถัดไป
             self.prev_errors[i] = error
+            self.prev_actuals[i] = actual
 
-        # Publish ผลลัพธ์ PWM กลับไปยัง Event Bus
         pub.sendMessage(TOPIC_PID_OUTPUT, pwm=pwm_output)
+
 
 if __name__ == "__main__":
     node = PIDNode()
-    print("Testing PID Node loop...")
+    print("Testing Anti-Spike Trapezoidal PID Node...")
